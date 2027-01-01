@@ -1,0 +1,413 @@
+import json
+import time
+import uuid
+from datetime import date, datetime
+from pathlib import Path
+
+import streamlit as st
+
+# -----------------------------
+# Paths and app constants
+# -----------------------------
+APP_DIR = Path(__file__).parent
+DATA_FILE = APP_DIR / "dashboard_data.json"
+UPLOAD_DIR = APP_DIR / "uploaded_tutes"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+CATEGORIES = ["University", "Pharmacy Exam Prep", "Research & Projects", "Tuition Classes"]
+PRIORITIES = ["High", "Medium", "Low"]
+ALLOWED_EXT = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
+TIMER_MODES = {"Focus": 25 * 60, "Short Break": 5 * 60, "Long Break": 15 * 60}
+
+DEFAULT_DATA = {
+    "tasks": [],
+    "notes": "",
+    "files": [],
+    "timer": {"mode": "Focus", "seconds_left": TIMER_MODES["Focus"], "running": False, "last_tick": None},
+}
+
+
+# -----------------------------
+# Persistence helpers
+# -----------------------------
+def load_data():
+    """Load dashboard state from JSON; fall back to defaults if missing/corrupt."""
+    if DATA_FILE.exists():
+        try:
+            with DATA_FILE.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    else:
+        data = {}
+
+    merged = json.loads(json.dumps(DEFAULT_DATA))
+    merged.update(data)
+    merged["timer"] = {**DEFAULT_DATA["timer"], **merged.get("timer", {})}
+    return merged
+
+
+def save_data(data):
+    """Persist tasks, notes, file metadata, and timer state."""
+    DATA_FILE.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+
+
+def normalize_date(value):
+    if not value:
+        return None
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)
+
+
+def parse_due(due_iso):
+    if not due_iso:
+        return None
+    try:
+        return datetime.fromisoformat(str(due_iso)).date()
+    except ValueError:
+        return None
+
+
+def days_until(due_iso):
+    due = parse_due(due_iso)
+    if due is None:
+        return None
+    return (due - date.today()).days
+
+
+def format_mmss(total_seconds):
+    total_seconds = max(0, int(total_seconds))
+    return f"{total_seconds // 60:02d}:{total_seconds % 60:02d}"
+
+
+# -----------------------------
+# Timer helpers
+# -----------------------------
+def set_timer_mode(mode):
+    timer = st.session_state.data["timer"]
+    timer.update({"mode": mode, "seconds_left": TIMER_MODES[mode], "running": False, "last_tick": None})
+    save_data(st.session_state.data)
+
+
+def start_pause_timer():
+    timer = st.session_state.data["timer"]
+    timer["running"] = not timer["running"]
+    timer["last_tick"] = time.time() if timer["running"] else None
+    save_data(st.session_state.data)
+
+
+def reset_timer():
+    timer = st.session_state.data["timer"]
+    timer.update({"seconds_left": TIMER_MODES[timer["mode"]], "running": False, "last_tick": None})
+    save_data(st.session_state.data)
+
+
+def tick_timer():
+    """Advance timer by real elapsed time to reduce drift; only runs while active."""
+    timer = st.session_state.data["timer"]
+    if not timer.get("running"):
+        return
+
+    now = time.time()
+    last = timer.get("last_tick") or now
+    elapsed = max(0, int(now - float(last)))
+
+    if elapsed:
+        timer["seconds_left"] = max(0, int(timer["seconds_left"]) - elapsed)
+        timer["last_tick"] = now
+
+        if timer["seconds_left"] <= 0:
+            timer["running"] = False
+            timer["last_tick"] = None
+            st.toast(f"{timer['mode']} session finished 🎉")
+
+        save_data(st.session_state.data)
+
+
+# -----------------------------
+# Page setup
+# -----------------------------
+st.set_page_config(page_title="Study & Work Dashboard", page_icon="🧭", layout="wide")
+if "data" not in st.session_state:
+    st.session_state.data = load_data()
+
+tick_timer()
+
+st.title("🧭 Personal Study & Work Dashboard")
+st.caption("Biological Science • Pharmacy Exam Prep • Research & Projects • Tuition Classes")
+
+# -----------------------------
+# Sidebar: Pomodoro + filters + notes
+# -----------------------------
+with st.sidebar:
+    st.header("⏱️ Pomodoro Timer")
+    timer = st.session_state.data["timer"]
+
+    mode_cols = st.columns(3)
+    for col, mode in zip(mode_cols, TIMER_MODES):
+        if col.button(mode, use_container_width=True, disabled=timer["running"] and timer["mode"] != mode):
+            set_timer_mode(mode)
+
+    st.metric(timer["mode"], format_mmss(timer["seconds_left"]))
+    b1, b2 = st.columns(2)
+    if b1.button("▶️ Start" if not timer["running"] else "⏸️ Pause", use_container_width=True):
+        start_pause_timer()
+        st.rerun()
+    if b2.button("↺ Reset", use_container_width=True):
+        reset_timer()
+        st.rerun()
+
+    # Short sleep + rerun keeps the countdown moving without long blocking loops.
+    if st.session_state.data["timer"]["running"]:
+        time.sleep(0.2)
+        st.rerun()
+
+    st.divider()
+    st.header("🗂️ Category Filter")
+    active_filter = st.selectbox("Show category", ["All"] + CATEGORIES)
+
+    st.divider()
+    st.header("🧾 Scratchpad")
+    notes = st.text_area(
+        "Quick notes",
+        value=st.session_state.data.get("notes", ""),
+        height=220,
+        placeholder="Meeting ideas, lab observations, lesson plans…",
+        label_visibility="collapsed",
+    )
+    if notes != st.session_state.data.get("notes", ""):
+        st.session_state.data["notes"] = notes
+        save_data(st.session_state.data)
+
+    st.download_button(
+        "💾 Download notes",
+        data=notes,
+        file_name="dashboard_notes.txt",
+        mime="text/plain",
+        use_container_width=True,
+    )
+
+# -----------------------------
+# Derived metrics
+# -----------------------------
+tasks = st.session_state.data["tasks"]
+files = st.session_state.data["files"]
+visible_tasks = [t for t in tasks if active_filter == "All" or t["category"] == active_filter]
+completed = [t for t in visible_tasks if t.get("done")]
+pending = [t for t in visible_tasks if not t.get("done")]
+progress = (len(completed) / len(visible_tasks)) if visible_tasks else 0
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Total tasks", len(visible_tasks))
+m2.metric("Completed", len(completed))
+m3.metric("Pending", len(pending))
+m4.metric("Uploaded tutes", len(files))
+st.progress(progress, text=f"Completion: {progress:.0%}")
+
+left, right = st.columns([1.05, 0.95], gap="large")
+
+# -----------------------------
+# Task manager
+# -----------------------------
+with left:
+    st.subheader("✅ Task & Reminder Manager")
+
+    with st.expander("➕ Add new task", expanded=True):
+        with st.form("add_task", clear_on_submit=True):
+            title = st.text_input("Title", placeholder="e.g. Finish enzyme kinetics lab report")
+            c1, c2, c3 = st.columns(3)
+            category = c1.selectbox("Category", CATEGORIES)
+            priority = c2.selectbox("Priority", PRIORITIES)
+            due = c3.date_input("Due date", value=date.today())
+
+            if st.form_submit_button("Add task", use_container_width=True) and title.strip():
+                tasks.append(
+                    {
+                        "id": str(uuid.uuid4()),
+                        "title": title.strip(),
+                        "category": category,
+                        "priority": priority,
+                        "due": normalize_date(due),
+                        "done": False,
+                        "created": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
+                save_data(st.session_state.data)
+                st.rerun()
+
+    priority_rank = {"High": 0, "Medium": 1, "Low": 2}
+    ordered = sorted(
+        visible_tasks,
+        key=lambda t: (
+            t.get("done", False),
+            days_until(t.get("due")) is None,
+            days_until(t.get("due")) if days_until(t.get("due")) is not None else 9999,
+            priority_rank.get(t.get("priority"), 3),
+            t.get("title", "").lower(),
+        ),
+    )
+
+    for task in ordered:
+        due_days = days_until(task.get("due"))
+        badge = "✅" if task.get("done") else ("🔴" if due_days is not None and due_days < 0 else "⏳")
+        label = (
+            f"{badge} **{task['title']}**  \n"
+            f"`{task['category']}` • `{task['priority']}` • Due: {task.get('due') or 'No date'}"
+        )
+
+        c_done, c_text, c_del = st.columns([0.08, 0.78, 0.14])
+        done_now = c_done.checkbox(
+            "Done",
+            value=bool(task.get("done")),
+            key=f"done_{task['id']}",
+            label_visibility="collapsed",
+        )
+        if done_now != bool(task.get("done")):
+            task["done"] = done_now
+            save_data(st.session_state.data)
+            st.rerun()
+
+        c_text.markdown(label, unsafe_allow_html=True)
+
+        if c_del.button("🗑️", key=f"del_{task['id']}", help="Delete task"):
+            tasks[:] = [t for t in tasks if t["id"] != task["id"]]
+            save_data(st.session_state.data)
+            st.rerun()
+
+    st.divider()
+    st.subheader("🔔 Upcoming Reminders")
+
+    reminders = []
+    for t in visible_tasks:
+        if t.get("done"):
+            continue
+
+        d = days_until(t.get("due"))
+        if d is None:
+            status, when = "No due date", "—"
+        elif d < 0:
+            status, when = "Overdue", f"{abs(d)} day(s) ago"
+        elif d == 0:
+            status, when = "Due today", "Today"
+        else:
+            status, when = "Upcoming", f"In {d} day(s)"
+
+        reminders.append(
+            {
+                "Task": t["title"],
+                "Category": t["category"],
+                "Priority": t["priority"],
+                "Status": status,
+                "When": when,
+                "Due": t.get("due") or "—",
+                "_d": d if d is not None else 9999,
+            }
+        )
+
+    if reminders:
+        st.dataframe(
+            sorted(reminders, key=lambda r: (r["Status"] == "No due date", r["_d"])),
+            use_container_width=True,
+            hide_index=True,
+            column_order=["Task", "Category", "Priority", "Status", "When", "Due"],
+        )
+    else:
+        st.info("No pending reminders. Nice work!")
+
+# -----------------------------
+# Tutes and materials library
+# -----------------------------
+with right:
+    st.subheader("📚 Tutes & Materials Library")
+    st.caption("Allowed: PDF, DOCX, PPTX, TXT, PNG, JPG, JPEG")
+
+    uploaded = st.file_uploader(
+        "Upload study material",
+        type=[e.lstrip(".") for e in sorted(ALLOWED_EXT)],
+        accept_multiple_files=True,
+        label_visibility="collapsed",
+    )
+    file_category = st.selectbox("Tag uploads as", CATEGORIES, key="upload_category")
+
+    if uploaded:
+        for f in uploaded:
+            ext = Path(f.name).suffix.lower()
+            if ext not in ALLOWED_EXT:
+                st.error(f"{f.name}: unsupported file type.")
+                continue
+
+            stored = f"{uuid.uuid4().hex}{ext}"
+            (UPLOAD_DIR / stored).write_bytes(f.getbuffer())
+            files.append(
+                {
+                    "id": str(uuid.uuid4()),
+                    "name": f.name,
+                    "stored": stored,
+                    "category": file_category,
+                    "size": len(f.getbuffer()),
+                    "uploaded": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
+
+        save_data(st.session_state.data)
+        st.success("Upload complete.")
+        st.rerun()
+
+    file_filter = st.selectbox("Filter files", ["All"] + CATEGORIES, key="file_filter")
+    visible_files = [x for x in files if file_filter == "All" or x["category"] == file_filter]
+
+    for meta in visible_files:
+        path = UPLOAD_DIR / meta["stored"]
+        row_name, row_actions = st.columns([0.72, 0.28])
+        row_name.markdown(
+            f"**{meta['name']}**  \n"
+            f"`{meta['category']}` • {meta['size'] / 1024:.1f} KB • {meta['uploaded'][:10]}"
+        )
+
+        if not path.exists():
+            row_actions.warning("Missing file", icon="⚠️")
+        else:
+            row_actions.download_button(
+                "⬇️ Download",
+                data=path.read_bytes(),
+                file_name=meta["name"],
+                key=f"dl_{meta['id']}",
+                use_container_width=True,
+            )
+
+        if row_actions.button("🗑️ Delete", key=f"delfile_{meta['id']}", use_container_width=True):
+            try:
+                path.unlink(missing_ok=True)
+            finally:
+                files[:] = [x for x in files if x["id"] != meta["id"]]
+                save_data(st.session_state.data)
+                st.rerun()
+
+    if not visible_files:
+        st.info("No materials in this category yet.")
+
+    st.divider()
+    st.subheader("📤 Backup / Restore")
+    bc1, bc2 = st.columns(2)
+    bc1.download_button(
+        "Download JSON backup",
+        DATA_FILE.read_text(encoding="utf-8"),
+        "dashboard_data.json",
+        "application/json",
+        use_container_width=True,
+    )
+    restore = bc2.file_uploader("Restore JSON", type=["json"], label_visibility="collapsed")
+
+    if restore is not None:
+        try:
+            restored = json.loads(restore.read().decode("utf-8"))
+            if not isinstance(restored, dict) or "tasks" not in restored or "files" not in restored:
+                raise ValueError("Invalid dashboard JSON")
+
+            st.session_state.data = {**json.loads(json.dumps(DEFAULT_DATA)), **restored}
+            save_data(st.session_state.data)
+            st.success("Restored from backup.")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Restore failed: {exc}")
